@@ -1,27 +1,26 @@
-use std::{collections::HashSet, time::Duration};
+use std::time::Duration;
 
 use chrono::Local;
 use clap::Parser;
 use crossterm::{
     self,
     event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers},
-    style::Color,
 };
 use promkit::{PaneFactory, grapheme::StyledGraphemes, text};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
+mod clipboard;
 mod operator;
 mod pipeline;
 mod prompt;
-use prompt::EditorTheme;
 mod queue;
 mod render;
 use render::NotifyMessage;
 
 use crate::{
     operator::{Buffer, EventOperator, EventStream},
-    pipeline::Pipeline,
-    prompt::Prompt,
+    pipeline::{Pipeline, parse_pipeline},
+    prompt::{Prompt, EditorTheme},
     render::{PaneIndex, SharedRenderer},
 };
 
@@ -29,6 +28,9 @@ use crate::{
 #[derive(Parser)]
 #[command(name = "epiq", version)]
 pub struct Args {
+    /// Optional pipeline to import (e.g., 'ls -l | grep pattern')
+    pipeline: Option<String>,
+
     #[arg(
         long,
         default_value = "1000",
@@ -64,6 +66,7 @@ pub struct Args {
     output_render_interval: u64,
 }
 
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -93,6 +96,7 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let (output_tx, output_rx) = mpsc::channel(1);
+    let (oneshot_tx, oneshot_rx) = mpsc::channel::<oneshot::Sender<String>>(1);
     let output_renderer = shared_renderer.clone();
     let output_event_subscriber = broadcast_event_tx.subscribe();
     let output_reset_subscriber = broadcast_reset_tx.subscribe();
@@ -100,6 +104,7 @@ async fn main() -> anyhow::Result<()> {
         output_stream(
             queue::State::new(args.output_queue_size),
             output_rx,
+            oneshot_rx,
             output_event_subscriber,
             output_reset_subscriber,
             output_renderer,
@@ -108,29 +113,39 @@ async fn main() -> anyhow::Result<()> {
         .await
     });
 
-    let mut prompt = Prompt::spawn(
-        broadcast_event_tx.subscribe(),
-        notify_tx.clone(),
-        // TODO: Configurable theme
-        (
-            // Head theme
-            EditorTheme {
-                prefix: String::from("❯❯ "),
-                prefix_fg_color: Color::DarkGreen,
-                active_char_bg_color: Color::DarkCyan,
-                word_break_chars: HashSet::from(['.', '|', '(', ')', '[', ']']),
-            },
-            // Pipe theme
-            EditorTheme {
-                prefix: String::from("❚ "),
-                prefix_fg_color: Color::DarkYellow,
-                active_char_bg_color: Color::DarkCyan,
-                word_break_chars: HashSet::from(['.', '|', '(', ')', '[', ']']),
-            },
+    let mut prompt = match args.pipeline.as_deref().map(parse_pipeline) {
+        Some(Ok(commands)) => Prompt::spawn_with_pipeline(
+            broadcast_event_tx.subscribe(),
+            notify_tx.clone(),
+            EditorTheme::default_themes(),
+            crossterm::terminal::size()?,
+            shared_renderer.clone(),
+            commands,
         ),
-        crossterm::terminal::size()?,
-        shared_renderer.clone(),
-    );
+        Some(Err(e)) => {
+            // Show error and fall back to empty editor
+            let _ = notify_tx
+                .send(NotifyMessage::Error(format!(
+                    "Failed to parse pipeline: {}",
+                    e
+                )))
+                .await;
+            Prompt::spawn(
+                broadcast_event_tx.subscribe(),
+                notify_tx.clone(),
+                EditorTheme::default_themes(),
+                crossterm::terminal::size()?,
+                shared_renderer.clone(),
+            )
+        }
+        None => Prompt::spawn(
+            broadcast_event_tx.subscribe(),
+            notify_tx.clone(),
+            EditorTheme::default_themes(),
+            crossterm::terminal::size()?,
+            shared_renderer.clone(),
+        ),
+    };
 
     'outer: while let Some(events) = event_rx.recv().await {
         for event in events {
@@ -144,6 +159,54 @@ async fn main() -> anyhow::Result<()> {
                     }),
                     _,
                 )) => break 'outer,
+                // Ctrl+Q: Copy pipeline text to clipboard
+                EventStream::Buffer(Buffer::Other(
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Char('q'),
+                        modifiers: KeyModifiers::CONTROL,
+                        kind: KeyEventKind::Press,
+                        state: KeyEventState::NONE,
+                    }),
+                    _,
+                )) => {
+                    let pipeline_text = prompt.get_all_texts().await.join(" | ");
+                    let message = clipboard::copy_pipeline_to_clipboard(&pipeline_text);
+                    let _ = notify_tx.send(message).await;
+                }
+                // Ctrl+O: Copy output queue text to clipboard
+                EventStream::Buffer(Buffer::Other(
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Char('o'),
+                        modifiers: KeyModifiers::CONTROL,
+                        kind: KeyEventKind::Press,
+                        state: KeyEventState::NONE,
+                    }),
+                    _,
+                )) => {
+                    let (response_tx, response_rx) = oneshot::channel();
+                    if let Ok(_) = oneshot_tx.send(response_tx).await {
+                        match response_rx.await {
+                            Ok(output_text) => {
+                                let message = clipboard::copy_output_to_clipboard(&output_text);
+                                let _ = notify_tx.send(message).await;
+                            }
+                            Err(e) => {
+                                let _ = notify_tx
+                                    .send(NotifyMessage::Error(format!(
+                                        "Failed to get output text: {:?}",
+                                        e
+                                    )))
+                                    .await;
+                            }
+                        }
+                    } else {
+                        let _ = notify_tx
+                            .send(NotifyMessage::Error(
+                                "Failed to request output text".to_string(),
+                            ))
+                            .await;
+                    }
+                }
                 // There is no way to capture ONLY mouse scroll events,
                 // so, toggle enabling and disabling of capturing all mouse events with Esc.
                 // https://github.com/crossterm-rs/crossterm/issues/640
@@ -245,6 +308,7 @@ async fn notify_stream(
 async fn output_stream(
     mut queue: queue::State,
     mut stdout_stream: mpsc::Receiver<String>,
+    mut oneshot_stream: mpsc::Receiver<oneshot::Sender<String>>,
     mut event_stream: broadcast::Receiver<EventStream>,
     mut reset: broadcast::Receiver<()>,
     shared_renderer: SharedRenderer,
@@ -281,6 +345,10 @@ async fn output_stream(
                 if shifted {
                     last_modified_time = Local::now();
                 }
+            },
+            Some(response_tx) = oneshot_stream.recv() => {
+                let output_text = queue.get_all_text();
+                let _ = response_tx.send(output_text);
             },
             maybe_line = stdout_stream.recv() => {
                 match maybe_line {

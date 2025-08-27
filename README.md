@@ -9,10 +9,14 @@ Laboratory for pipeline construction with feedback.
 ## Overview
 
 *empiriqa* (command name is `epiq`) is a tool for interactively manipulating
-UNIX pipelines `|`. You can individually edit, add, delete, and toggle 
+UNIX pipelines `|`. You can individually edit, add, delete, and toggle
 disable/enable for each pipeline stage. It allows you to easily and
 efficiently experiment with data processing and analysis using commands.
 Additionally, you can execute commands with continuous output streams like `tail -f`.
+
+You can start with an empty editor or import an existing pipeline directly from
+the command line (e.g., `epiq 'ls -l | grep txt'`) to pre-populate the editor
+stages and begin experimenting immediately.
 
 *empiriqa* can be considered a generalization of tools like
 [*jnv*](https://github.com/ynqa/jnv) (interactive JSON filter using jq) and
@@ -50,7 +54,10 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ynqa/empiriqa/releases/
 % epiq -h
 Laboratory for pipeline construction with feedback
 
-Usage: epiq [OPTIONS]
+Usage: epiq [OPTIONS] [PIPELINE]
+
+Arguments:
+  [PIPELINE]  Optional pipeline to import (e.g., 'ls -l | grep pattern')
 
 Options:
       --output-queue-size <OUTPUT_QUEUE_SIZE>
@@ -65,6 +72,20 @@ Options:
           Print version
 ```
 
+## Pipeline Import
+
+You can import an existing pipeline by passing it as an argument when starting
+epiq.
+
+```bash
+epiq 'ls -l | grep txt'
+```
+
+This will create two editor stages that may then be manipulated in the UI:
+
+1. `ls -l`
+2. `grep txt`
+
 ## Keymap
 
 | Key         | Function                      |
@@ -75,6 +96,8 @@ Options:
 | `Ctrl+B`    | Add new pipeline stage        |
 | `Ctrl+D`    | Delete current pipeline stage |
 | `Ctrl+X`    | Disable/Enable current stage  |
+| `Ctrl+Q`    | Copy pipeline commands        |
+| `Ctrl+O`    | Copy output to clipboard      |
 | `↑`/`↓`     | Move between stages           |
 | `←`/`→`     | Move cursor left/right        |
 | `Ctrl+A`    | Move to beginning of line     |
@@ -128,6 +151,18 @@ testing.
 
 Disabled stages are displayed with a strikethrough, making them visually
 distinguishable.
+
+### Ctrl+Q/Ctrl+O: Clipboard functionality
+
+The current pipeline or reseult may be copied to system for further use.
+
+**Ctrl+Q (Copy Pipeline)**: Copies the current pipeline commands as raw text
+joined with " | " (e.g., "ls -la | grep .txt"). This allows you to easily share
+or save your pipeline configurations.
+
+**Ctrl+O (Copy Output)**: Copies all output currently stored in the queue
+to the clipboard as plain text. Useful for saving results or sharing command
+output.
 
 ### Behavior when resizing
 
